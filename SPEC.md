@@ -760,6 +760,27 @@ runs shell recipes stored in the shared log. Hook trust is per-hook,
 hash-based, and granted once interactively via `/hooks`; headless runs use
 `--dangerously-bypass-hook-trust`.
 
+**Antigravity-side integration**: `casefile hooks install antigravity` merges a
+top-level `"casefile"` entry into `.agents/hooks.json` (preserving sibling
+hooks and any explicit `"enabled"` flag), installs `.agents/skills/casefile/SKILL.md`
+using the same portable CLI command as `AGENTS.md` (no machine-local absolute
+paths), and maintains the managed `AGENTS.md` section. Antigravity runs hook
+commands with cwd set to `.agents/`, uses flat handler lists for
+`SessionStart` and `Stop` and a matcher-grouped list for `PostToolUse`
+(`matcher: "run_command"`), and speaks its own camelCase JSON contract:
+`SessionStart` emits `{"injectSteps": [{"systemMessage": {"systemMessage": ...}}]}`;
+`PostToolUse` receives `toolCall: {name, args: {CommandLine}}` plus an
+optional top-level `error` string (no stdout/stderr body) and always returns
+`{}`; `Stop` checks `continuationActive` (advancing the `pulse-<conversationId>`
+cursor and returning `{"decision": "allow"}` without looping), ignores
+non-`NO_TOOL_CALL` terminations (`USER_CANCELED`, `ERROR`, limits), and
+triggers a secretary sweep with `{"decision": "continue", "reason": ...}`
+attributed to `gemini` (aliases `antigravity`, `agy`, `google`). Each command
+in `.agents/hooks.json` resolves `../.casefile/hooks/<script>` and falls back
+via `git rev-parse --git-common-dir` + `--show-prefix` inside linked worktrees,
+emitting valid no-op JSON (`{}` or `{"decision":"allow"}`) when the store is
+absent (P9).
+
 **`casefile init` is the single onboarding step**: it creates `.casefile`,
 opens a default case named after the project directory (no title/goal
 ceremony), and installs hooks for all supported vendors. Idempotent.

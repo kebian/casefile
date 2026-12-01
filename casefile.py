@@ -109,6 +109,10 @@ AUTHOR_ALIASES = {
     "grok-4.5": "grok",
     "grok45": "grok",
     "grok-45": "grok",
+    # Google / Antigravity models → family author "gemini"
+    "google": "gemini",
+    "antigravity": "gemini",
+    "agy": "gemini",
 }
 
 ENTRY_TYPES = {
@@ -289,6 +293,9 @@ def normalize_author(author: str) -> str:
     # unlisted versioned xAI ids: grok47, grok-5, grok5.2 → grok
     if re.match(r"grok-?\d", a):
         return "grok"
+    # unlisted versioned Gemini ids: gemini-2.5, gemini3, gemini-4 → gemini
+    if re.match(r"gemini-?\d", a):
+        return "gemini"
     return a
 
 
@@ -313,7 +320,7 @@ def resolved_write_author(explicit: str | None = None) -> str:
     author, source = resolve_author(explicit)
     if source == "default" or author in ("", "agent"):
         die(
-            f"identity unset — set {ENV_AUTHOR}=claude|codex|grok in .env "
+            f"identity unset — set {ENV_AUTHOR}=claude|codex|grok|gemini in .env "
             f"(or .casefile/author), or pass -a",
             EXIT_IDENTITY,
         )
@@ -1348,8 +1355,8 @@ def identity_mandate(author: str | None = None, source: str | None = None) -> li
     lines = [
         f"REQUIRED: export {ENV_AUTHOR}=<your-identity> before filing claims.",
         f"  Examples: {ENV_AUTHOR}=claude  |  {ENV_AUTHOR}=codex  |  "
-        f"{ENV_AUTHOR}=grok  |  {ENV_AUTHOR}=fable",
-        f"  (aliases: fable/sonnet/opus→claude, grok45/xai→grok, gpt→codex)",
+        f"{ENV_AUTHOR}=grok  |  {ENV_AUTHOR}=gemini",
+        f"  (aliases: fable/sonnet/opus→claude, grok45/xai→grok, gpt→codex, antigravity/agy→gemini)",
         f"  Then: casefile boot   OR pass -a {claimed} on every write.",
         "  User words only with -a user. Never leave identity as default `agent`.",
     ]
@@ -4552,7 +4559,7 @@ def build_boot_report(root: Path, entries: list[dict], meta: dict, case: str,
         next_actions.insert(0, f"casefile board unread --for {author}  # read and reply at work boundaries")
     if author_source == "default":
         next_actions = [
-            f"export {ENV_AUTHOR}=claude|codex|grok|fable   "
+            f"export {ENV_AUTHOR}=claude|codex|grok|gemini   "
             f"# REQUIRED before any add/endorse/packet",
             f"casefile whoami   # confirm author is not default `agent`",
         ] + next_actions
@@ -5181,33 +5188,52 @@ def _maintenance_due(root, now=None, interval=MAINTENANCE_INTERVAL_S):
 
 
 def _field(hook, *names, default=None):
-    """Claude/Codex use snake_case; Grok uses camelCase. Accept both."""
+    """Claude/Codex use snake_case; Grok/Antigravity use camelCase. Accept all."""
     for name in names:
         if name in hook and hook[name] is not None:
             return hook[name]
     return default
 
 
-def main():
-    hook = json.loads(sys.stdin.read())
-    # Claude: tool_name=Bash; Grok: toolName=run_terminal_command (matcher
-    # still fires on Bash via alias, but the payload carries the real name).
-    tool = str(_field(hook, "tool_name", "toolName", default="") or "")
-    if tool not in ("Bash", "bash", "run_terminal_command"):
+def _is_antigravity(hook) -> bool:
+    return isinstance(hook, dict) and any(k in hook for k in (
+        "conversationId", "continuationActive", "toolCall",
+        "artifactDirectoryPath", "workspacePaths",
+    ))
+
+
+def _observe(hook):
+    tc = hook.get("toolCall")
+    if isinstance(tc, dict):
+        # Antigravity: toolCall={name: "run_command", args: {CommandLine: "..."}}
+        # with optional top-level "error" on failure (no stdout/stderr body).
+        tool = str(tc.get("name") or "")
+        tool_input = tc.get("args") or {}
+        if not isinstance(tool_input, dict):
+            return
+        cmd = str(tool_input.get("CommandLine") or tool_input.get("command") or "")
+        stdout = ""
+        stderr = str(hook.get("error") or "")
+        failed = bool(stderr)
+    else:
+        # Claude: tool_name=Bash; Grok: toolName=run_terminal_command (matcher
+        # still fires on Bash via alias, but the payload carries the real name).
+        tool = str(_field(hook, "tool_name", "toolName", default="") or "")
+        tool_input = _field(hook, "tool_input", "toolInput", default={}) or {}
+        if not isinstance(tool_input, dict):
+            return
+        cmd = str(tool_input.get("command", "") or "")
+        # Claude: tool_response; Grok: toolResult
+        resp = _field(hook, "tool_response", "toolResult", default={}) or {}
+        if not isinstance(resp, dict):
+            resp = {"stdout": str(resp)}
+        stdout = str(resp.get("stdout", ""))
+        stderr = str(resp.get("stderr", ""))
+        failed = bool(FAILURE.search(stderr) or FAILURE.search(stdout[-2000:]))
+    if tool not in ("Bash", "bash", "run_terminal_command", "run_command"):
         return
-    tool_input = _field(hook, "tool_input", "toolInput", default={}) or {}
-    if not isinstance(tool_input, dict):
-        return
-    cmd = tool_input.get("command", "")
     if not cmd or "casefile" in cmd:
         return  # never observe the tool observing itself
-    # Claude: tool_response; Grok: toolResult
-    resp = _field(hook, "tool_response", "toolResult", default={}) or {}
-    if not isinstance(resp, dict):
-        resp = {"stdout": str(resp)}
-    stdout = str(resp.get("stdout", ""))
-    stderr = str(resp.get("stderr", ""))
-    failed = bool(FAILURE.search(stderr) or FAILURE.search(stdout[-2000:]))
     if not (INTERESTING.search(cmd) or failed):
         return
     out = (stdout + "\n" + stderr).strip()
@@ -5222,6 +5248,17 @@ def main():
                        cwd=root, capture_output=True, timeout=10)
         subprocess.run(cli + ["sync-journal"],  # §13: external journals ride too
                        cwd=root, capture_output=True, timeout=10)
+
+
+def main():
+    hook = json.loads(sys.stdin.read())
+    is_agy = _is_antigravity(hook)
+    try:
+        _observe(hook)
+    except Exception:
+        pass
+    if is_agy:
+        print("{}")
 
 
 if __name__ == "__main__":
@@ -5278,25 +5315,38 @@ SWEEP_MARKER_PREFIX = "secretary sweep"  # same test as lint's UNSWEPT rule
 
 ROOT = Path(__file__).resolve().parents[2]  # <repo>/.casefile/hooks/sweep.py
 
-# Installing vendor may pass author as argv[1] (codex); otherwise prefer an
-# explicit CASEFILE_AUTHOR.  A plain Grok launch does not set that variable,
-# but its hook runner always injects both reserved GROK_* values, so use those
-# as the runtime discriminator before the bare claude-code default.
-AUTHOR = (
-    (sys.argv[1] if len(sys.argv) > 1 else "").strip()
-    or (os.environ.get("CASEFILE_AUTHOR") or "").strip()
-    or ("grok" if os.environ.get("GROK_HOOK_EVENT")
-        and os.environ.get("GROK_SESSION_ID") else "")
-    or "claude"
-)
+# Installing vendor may pass author as argv[1] (codex, gemini); otherwise
+# prefer an explicit CASEFILE_AUTHOR.  A plain Grok launch does not set that
+# variable, but its hook runner always injects both reserved GROK_* values,
+# and Antigravity sends its own camelCase envelope (conversationId /
+# continuationActive), so detect those before the bare claude-code default.
+def _effective_author(is_agy: bool = False) -> str:
+    return (
+        (sys.argv[1] if len(sys.argv) > 1 else "").strip()
+        or (os.environ.get("CASEFILE_AUTHOR") or "").strip()
+        or ("grok" if os.environ.get("GROK_HOOK_EVENT")
+            and os.environ.get("GROK_SESSION_ID") else "")
+        or ("gemini" if is_agy else "")
+        or "claude"
+    )
+
+
+AUTHOR = _effective_author()
 
 
 def _field(hook, *names, default=None):
-    """Claude/Codex: snake_case. Grok: camelCase. Accept both."""
+    """Claude/Codex: snake_case. Grok/Antigravity: camelCase. Accept all."""
     for name in names:
         if name in hook and hook[name] is not None:
             return hook[name]
     return default
+
+
+def _is_antigravity(hook) -> bool:
+    return isinstance(hook, dict) and any(k in hook for k in (
+        "conversationId", "continuationActive", "toolCall",
+        "artifactDirectoryPath", "workspacePaths",
+    ))
 
 
 def _cli_display(root):
@@ -5315,15 +5365,20 @@ def _cli_display(root):
 
 CLI = _cli_display(ROOT)
 
-REASON = (
-    "Secretary sweep (casefile): before ending, diff this conversation against "
-    "the casefile log. Anything decided, constrained, observed, or ruled out "
-    f"here that isn't recorded? File it with `{CLI} add ...` using "
-    f"the correct type and author (user for the user's words, {AUTHOR} for your "
-    "own). Then file the sweep marker — "
-    f"`{CLI} add -t note -a {AUTHOR} \"secretary sweep: <gaps filed, "
-    "or 'nothing unrecorded'>\"` — and finish."
-)
+
+def _reason(author: str) -> str:
+    return (
+        "Secretary sweep (casefile): before ending, diff this conversation against "
+        "the casefile log. Anything decided, constrained, observed, or ruled out "
+        f"here that isn't recorded? File it with `{CLI} add ...` using "
+        f"the correct type and author (user for the user's words, {author} for your "
+        "own). Then file the sweep marker — "
+        f"`{CLI} add -t note -a {author} \"secretary sweep: <gaps filed, "
+        "or 'nothing unrecorded'>\"` — and finish."
+    )
+
+
+REASON = _reason(AUTHOR)
 
 
 LOG = ROOT / ".casefile" / "log.jsonl"
@@ -5436,7 +5491,7 @@ def sweep_due(entries: list[dict], now: datetime | None = None,
     return False
 
 
-def pulse(root: Path, session_id: str):
+def pulse(root: Path, session_id: str, emit: bool = True):
     lines = raw_lines(root / ".casefile" / "log.jsonl")
     total = len(lines)
     cur_dir = root / ".casefile" / "state"
@@ -5451,7 +5506,7 @@ def pulse(root: Path, session_id: str):
     tmp = cursor.with_suffix(".tmp")
     tmp.write_text(str(total))
     os.replace(tmp, cursor)
-    if not delta:
+    if not emit or not delta:
         return
     hb = root / ".casefile" / "ui" / "heartbeat"
     try:
@@ -5468,20 +5523,40 @@ def pulse(root: Path, session_id: str):
                       f"— {total} total"}))
 
 
-def main():
-    hook = json.load(sys.stdin)
+def _run(hook, is_agy: bool):
     # Claude/Codex: stop_hook_active + session_id
-    # Grok: stopHookActive + sessionId  (camelCase envelope — see Grok hooks docs)
-    if _field(hook, "stop_hook_active", "stopHookActive"):
-        sid = str(_field(hook, "session_id", "sessionId", default="") or "")
-        pulse(ROOT, sid)  # final pass: pulse (H7)
-        return
+    # Grok: stopHookActive + sessionId (camelCase envelope)
+    # Antigravity: continuationActive + conversationId (Stop output only takes
+    # decision/reason, so advance the cursor and allow stop without pulsing).
+    if _field(hook, "stop_hook_active", "stopHookActive", "continuationActive"):
+        sid = str(_field(hook, "session_id", "sessionId", "conversationId",
+                         default="") or "")
+        pulse(ROOT, sid, emit=not is_agy)  # final pass: pulse (H7)
+        return None
+    if is_agy:
+        term = hook.get("terminationReason")
+        if term and term != "NO_TOOL_CALL":
+            return None
     if not _active_case(ROOT):
-        return  # no active case means nothing to sweep
+        return None  # no active case means nothing to sweep
     if not sweep_due(_parse(tail_lines(LOG, SWEEP_TAIL_LINES)),
                      stamp=_stamp(ROOT)):
-        return  # nothing worth a sweep since the last sweep: end quietly
-    print(json.dumps({"decision": "block", "reason": REASON}))
+        return None  # nothing worth a sweep since the last sweep: end quietly
+    reason = _reason(_effective_author(is_agy))
+    return {"decision": "continue" if is_agy else "block", "reason": reason}
+
+
+def main():
+    hook = json.load(sys.stdin)
+    is_agy = _is_antigravity(hook)
+    try:
+        out = _run(hook, is_agy)
+    except Exception:
+        out = None
+    if out is None and is_agy:
+        out = {"decision": "allow"}
+    if out is not None:
+        print(json.dumps(out))
 
 
 def _active_case(root: Path) -> str | None:
@@ -5518,15 +5593,21 @@ from pathlib import Path
 
 
 def _field(hook, *names, default=None):
-    """Claude/Codex: snake_case. Grok: camelCase. Accept both."""
+    """Claude/Codex: snake_case. Grok/Antigravity: camelCase. Accept all."""
     for name in names:
         if name in hook and hook[name] is not None:
             return hook[name]
     return default
 
 
-def main():
-    hook = json.load(sys.stdin)
+def _is_antigravity(hook) -> bool:
+    return isinstance(hook, dict) and any(k in hook for k in (
+        "conversationId", "continuationActive", "toolCall",
+        "artifactDirectoryPath", "workspacePaths",
+    ))
+
+
+def _run(hook) -> str | None:
     root = Path(__file__).resolve().parents[2]
     cf = root / ".casefile"
     entries = [l for l in (cf / "log.jsonl").read_text().splitlines() if l.strip()] \
@@ -5538,9 +5619,9 @@ def main():
         try:
             active = json.loads((cf / "meta.json").read_text()).get("active_case")
         except Exception:
-            return
+            return None
     if not active:
-        return
+        return None
     open_q = 0
     resolved = set()
     parsed = []
@@ -5554,7 +5635,8 @@ def main():
             resolved.update(e.get("refs", []))
     open_q = sum(1 for e in parsed if e.get("type") == "question"
                  and e["id"] not in resolved)
-    sid = str(_field(hook, "session_id", "sessionId", default="") or "") or "default"
+    sid = str(_field(hook, "session_id", "sessionId", "conversationId",
+                     default="") or "") or "default"
     state = cf / "state"
     state.mkdir(parents=True, exist_ok=True)
     tmp = state / f"pulse-{sid}.tmp"
@@ -5565,11 +5647,26 @@ def main():
         id_line = f"CASEFILE_AUTHOR={author} (ok)"
     else:
         id_line = ("CASEFILE_AUTHOR unset — export CASEFILE_AUTHOR="
-                   "claude|codex|grok|fable before filing "
+                   "claude|codex|grok|gemini before filing "
                    "(run: casefile whoami && casefile boot)")
-    print(json.dumps({"systemMessage":
-                      f"casefile: {active} — {len(parsed)} entries, "
-                      f"{open_q} open questions. {id_line}"}))
+    return (f"casefile: {active} — {len(parsed)} entries, "
+            f"{open_q} open questions. {id_line}")
+
+
+def main():
+    hook = json.load(sys.stdin)
+    is_agy = _is_antigravity(hook)
+    try:
+        msg = _run(hook)
+    except Exception:
+        msg = None
+    if is_agy:
+        if msg:
+            print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}))
+        else:
+            print("{}")
+    elif msg:
+        print(json.dumps({"systemMessage": msg}))
 
 
 if __name__ == "__main__":
@@ -5610,6 +5707,7 @@ in agent launch scripts so SKILL.md never drifts from the CLI.
 export CASEFILE_AUTHOR=claude    # Anthropic models (fable/sonnet/opus alias here)
 # export CASEFILE_AUTHOR=codex   # OpenAI / Codex
 # export CASEFILE_AUTHOR=grok    # xAI (grok45/grok4/… alias here)
+# export CASEFILE_AUTHOR=gemini  # Google / Antigravity (antigravity/agy alias here)
 ```
 
 - Run `python3 casefile.py whoami` — if it says `from default` / author `agent`,
@@ -5905,7 +6003,8 @@ without it.
 
 - **Start every session with one command:**
   `python3 casefile.py boot -a <your-id>`. Pick a durable id for *this* agent
-  (e.g. `claude`, `codex`, `grok`; `fable`→claude, `grok45`→grok) and pass it
+  (e.g. `claude`, `codex`, `grok`, `gemini`; `fable`→claude, `grok45`→grok,
+  `antigravity`/`agy`→gemini) and pass it
   with `-a` on every write, or export `CASEFILE_AUTHOR` where your shell keeps
   it between commands. Never file as anonymous `agent`. Exit 40 means the
   identity is unset: fix it and rerun. Exits 10, 20 and 30 (mailbox, drift,
@@ -5952,7 +6051,8 @@ without it.
   This is how mistranscription gets caught. Your own routine filing is silent
   by default; show it on request.
 - File hypotheses, decisions, observations, and questions as you work —
-  the conventions in `.claude/skills/casefile/SKILL.md` apply to any agent.
+  the conventions in `.claude/skills/casefile/SKILL.md` (or
+  `.agents/skills/casefile/SKILL.md`) apply to any agent.
   Never edit `.casefile/log.jsonl` by hand."""
 
 
@@ -6057,18 +6157,111 @@ def _install_claude(root: Path):
           "session for new hooks to take effect")
 
 
+def _install_agents_md(root: Path):
+    verb = _managed_block(root / "AGENTS.md", AGENTS_BEGIN, AGENTS_END,
+                          AGENTS_SNIPPET.replace("python3 casefile.py",
+                                                 cli_invocation_shared(root)))
+    print(f"{verb}: AGENTS.md")
+
+
 def _install_codex(root: Path):
     cfg = codex_home() / "config.toml"
     verb = _managed_block(cfg, CODEX_HOOKS_BEGIN, CODEX_HOOKS_END,
                           CODEX_HOOKS_TOML)
     print(f"{verb}: {cfg} (global block; dispatches per-project)")
-    verb = _managed_block(root / "AGENTS.md", AGENTS_BEGIN, AGENTS_END,
-                          AGENTS_SNIPPET.replace("python3 casefile.py",
-                                                 cli_invocation_shared(root)))
-    print(f"{verb}: AGENTS.md")
     print("note: codex hook trust is per-hook and one-time — run `codex`, "
           "open /hooks, and trust the casefile hooks (headless runs can pass "
           "--dangerously-bypass-hook-trust)")
+
+
+def _guarded_antigravity(script: str, *extra_args: str,
+                         noop_json: str = "{}") -> str:
+    """A hook command for `.agents/hooks.json` (whose cwd is `.agents/`).
+
+    Resolves the hook script relative to the project root (`../<script>`),
+    falling back to the main checkout via git's common dir inside a linked
+    worktree where `.casefile/` is not checked out. When the store is absent
+    altogether, emits `noop_json` and exits 0 so Antigravity sees valid JSON (P9).
+    """
+    args = "".join(f" {a}" for a in extra_args)
+    return (
+        f'p=../{script}; '
+        f'if [ ! -f "$p" ]; then '
+        f'd=$(git rev-parse --git-common-dir 2>/dev/null) '
+        f'&& s=$(git rev-parse --show-prefix 2>/dev/null) '
+        f'&& p="$(dirname "$d")/${{s%.agents/}}{script}"; '
+        f'fi; '
+        f'[ -f "$p" ] || {{ printf \'{noop_json}\\n\'; exit 0; }}; '
+        f'exec python3 "$p"{args}'
+    )
+
+
+def _antigravity_hook_entry(existing: dict | None = None) -> dict:
+    """Build the top-level `"casefile"` entry for `.agents/hooks.json`.
+
+    Antigravity uses flat handler lists for `SessionStart` and `Stop`, and
+    matcher-grouped lists for `PostToolUse` (matching `run_command`). Preserves
+    an operator's explicit `"enabled"` flag if already set.
+    """
+    entry: dict = {}
+    if isinstance(existing, dict) and "enabled" in existing:
+        entry["enabled"] = existing["enabled"]
+    entry["SessionStart"] = [
+        {
+            "type": "command",
+            "command": _guarded_antigravity(
+                ".casefile/hooks/session_start.py", noop_json="{}"
+            ),
+            "timeout": 10,
+        }
+    ]
+    entry["PostToolUse"] = [
+        {
+            "matcher": "run_command",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": _guarded_antigravity(
+                        ".casefile/hooks/observe.py", noop_json="{}"
+                    ),
+                    "timeout": 15,
+                }
+            ],
+        }
+    ]
+    entry["Stop"] = [
+        {
+            "type": "command",
+            "command": _guarded_antigravity(
+                ".casefile/hooks/sweep.py", "gemini",
+                noop_json='{"decision":"allow"}'
+            ),
+            "timeout": 10,
+        }
+    ]
+    return entry
+
+
+def _install_antigravity(root: Path):
+    hp = root / ".agents" / "hooks.json"
+    cfg = json.loads(hp.read_text()) if hp.exists() else {}
+    desired = _antigravity_hook_entry(cfg.get("casefile"))
+    if cfg.get("casefile") == desired:
+        print("unchanged: .agents/hooks.json (hooks already wired)")
+    else:
+        verb = "updated" if hp.exists() else "wrote"
+        cfg["casefile"] = desired
+        hp.parent.mkdir(parents=True, exist_ok=True)
+        hp.write_text(json.dumps(cfg, indent=2) + "\n")
+        print(f"{verb}: .agents/hooks.json (3 hook(s) wired)")
+    skill_rel = ".agents/skills/casefile/SKILL.md"
+    skill_body = (
+        SKILL_MD.replace("python3 casefile.py", cli_invocation_shared(root))
+        + "\n" + _cheatsheet_markdown()
+    )
+    print(f"{_write_if_changed(root / skill_rel, skill_body)}: {skill_rel}")
+    print("note: Antigravity loads .agents/hooks.json at session start — "
+          "restart the session for new hooks to take effect")
 
 
 def install_hooks(root: Path, vendor: str):
@@ -6077,6 +6270,10 @@ def install_hooks(root: Path, vendor: str):
         _install_claude(root)
     if vendor in ("codex", "all"):
         _install_codex(root)
+    if vendor in ("antigravity", "all"):
+        _install_antigravity(root)
+    if vendor in ("codex", "antigravity", "all"):
+        _install_agents_md(root)
 
 
 def cmd_hooks(args):
@@ -6298,7 +6495,7 @@ def cmd_upgrade(args):
     for line in identity_mandate(author, asource):
         print(line)
     if asource == "default":
-        print(f"hint: export {ENV_AUTHOR}=claude|codex|grok|fable before boot")
+        print(f"hint: export {ENV_AUTHOR}=claude|codex|grok|gemini before boot")
 
     if getattr(args, "json", False):
         print(json.dumps(report, indent=2))
@@ -6723,7 +6920,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("hooks", help="install vendor integration (hooks + skill)")
     s.add_argument("action", choices=["install"])
-    s.add_argument("vendor", choices=["claude-code", "codex", "all"])
+    s.add_argument("vendor", choices=["claude-code", "codex", "antigravity", "all"])
     s.set_defaults(fn=cmd_hooks)
 
     s = sub.add_parser(
@@ -6743,7 +6940,8 @@ def build_parser() -> argparse.ArgumentParser:
                         f"(default: $CASEFILE_BIN_DIR, else ~/.local/bin, else ~/bin)")
     s.add_argument("--force-link", action="store_true",
                    help="replace an existing non-casefile file at the link path")
-    s.add_argument("--vendor", choices=["claude-code", "codex", "all"], default="all",
+    s.add_argument("--vendor", choices=["claude-code", "codex", "antigravity", "all"],
+                   default="all",
                    help="which vendor hooks to refresh (default all)")
     s.add_argument("-a", "--author", help="session author for identity reminder")
     s.add_argument("--json", action="store_true", help="also print a JSON report")

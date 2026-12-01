@@ -122,14 +122,15 @@ python3 "$HOME/.local/share/casefile/casefile.py" init
 ```
 
 Native PowerShell can run the core Python CLI, but WSL is currently required
-for the generated Claude Code, Codex, and Grok-compatible shell hooks.
+for the generated Claude Code, Codex, Grok, and Antigravity shell hooks.
 
 `init` creates `.casefile/` (log + meta **tracked in git** for cross-machine
 continuity; only derived state is ignored via `.casefile/.gitignore`), opens
 a default case, installs agent instructions and hooks, and creates a
 `casefile` launcher in `~/.local/bin`. Restart the agent after initialization
-so it loads the new hooks. Codex asks you to trust them through `/hooks`;
-Grok uses `/hooks-trust`.
+so it loads the new hooks (Claude Code reads `.claude/settings.json`;
+Antigravity reads `.agents/hooks.json` and `.agents/skills/casefile/SKILL.md`).
+Codex asks you to trust them through `/hooks`; Grok uses `/hooks-trust`.
 
 **Core vs spitball.** The log half (`boot`, grades, recheck, recall, lint,
 packet) is durable and vendor-neutral. **Spitball** (multi-model

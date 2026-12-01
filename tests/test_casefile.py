@@ -1617,7 +1617,7 @@ class CliHooksInstallTests(CliBase):
 
     def test_installed_hooks_are_valid_python(self):
         self.cli("hooks", "install", "claude-code", expect=0)
-        for name in ("observe.py", "sweep.py"):
+        for name in ("observe.py", "sweep.py", "session_start.py"):
             p = subprocess.run([sys.executable, "-m", "py_compile",
                                 str(self.dir / ".casefile" / "hooks" / name)],
                                capture_output=True)
@@ -1658,6 +1658,114 @@ class CliHooksInstallTests(CliBase):
     def test_unknown_vendor_rejected(self):
         r = self.cli("hooks", "install", "cursor")
         self.assertNotEqual(r.rc, 0)
+
+    def test_antigravity_install_writes_portable_artifacts_and_merges(self):
+        hp = self.dir / ".agents" / "hooks.json"
+        hp.parent.mkdir(parents=True, exist_ok=True)
+        hp.write_text(json.dumps({
+            "lint-checker": {
+                "PostToolUse": [
+                    {"matcher": "run_command", "hooks": [{"type": "command", "command": "./lint.sh"}]}
+                ]
+            },
+            "casefile": {"enabled": False},
+        }))
+        r = self.cli("hooks", "install", "antigravity", expect=0)
+        for rel in (".casefile/hooks/observe.py", ".casefile/hooks/sweep.py",
+                    ".casefile/hooks/session_start.py",
+                    ".agents/hooks.json", ".agents/skills/casefile/SKILL.md",
+                    "AGENTS.md"):
+            self.assertTrue((self.dir / rel).exists(), rel)
+        cfg = json.loads(hp.read_text())
+        self.assertIn("lint-checker", cfg)  # sibling hook preserved
+        cf_hook = cfg["casefile"]
+        self.assertIs(cf_hook["enabled"], False)  # operator's enabled flag preserved
+        # SessionStart and Stop are flat handler lists; PostToolUse is matcher-grouped.
+        self.assertEqual(len(cf_hook["SessionStart"]), 1)
+        self.assertIn("session_start.py", cf_hook["SessionStart"][0]["command"])
+        self.assertEqual(len(cf_hook["PostToolUse"]), 1)
+        self.assertEqual(cf_hook["PostToolUse"][0]["matcher"], "run_command")
+        self.assertIn("observe.py", cf_hook["PostToolUse"][0]["hooks"][0]["command"])
+        self.assertEqual(len(cf_hook["Stop"]), 1)
+        self.assertIn("sweep.py", cf_hook["Stop"][0]["command"])
+        self.assertIn("gemini", cf_hook["Stop"][0]["command"])
+        # Tracked Antigravity files carry no machine-local absolute CLI path.
+        self.assertNotIn(str(CASEFILE.resolve()), hp.read_text())
+        skill = (self.dir / ".agents" / "skills" / "casefile" / "SKILL.md").read_text()
+        self.assertIn(AGENTS_CLI, skill)
+        self.assertNotIn(str(CASEFILE.resolve()), skill)
+        self.assertNotIn("python3 casefile.py", skill)
+        # Re-installing is idempotent.
+        r2 = self.cli("hooks", "install", "antigravity", expect=0)
+        self.assertIn("unchanged: .agents/hooks.json", r2.out)
+
+    def test_antigravity_hook_commands_no_op_with_valid_json_when_store_missing(self):
+        self.cli("hooks", "install", "antigravity", expect=0)
+        cf_hook = json.loads((self.dir / ".agents" / "hooks.json").read_text())["casefile"]
+        bare_agents = self.dir / "no-store" / ".agents"
+        bare_agents.mkdir(parents=True)
+        for ev, expected_empty in (
+            ("SessionStart", {}),
+            ("PostToolUse", {}),
+            ("Stop", {"decision": "allow"}),
+        ):
+            entries = cf_hook[ev]
+            cmds = ([h["command"] for g in entries for h in g["hooks"]]
+                    if ev == "PostToolUse" else [h["command"] for h in entries])
+            for cmd in cmds:
+                p = subprocess.run(["sh", "-c", cmd], cwd=bare_agents,
+                                   capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, f"{ev}: {p.stderr}")
+                self.assertEqual(p.stderr, "", ev)
+                self.assertEqual(json.loads(p.stdout), expected_empty, ev)
+
+    @unittest.skipUnless(shutil.which("git"), "git required")
+    def test_antigravity_hook_commands_resolve_store_from_linked_worktree(self):
+        self._git("init", "-q")
+        self._git("commit", "-q", "--allow-empty", "-m", "init")
+        self.cli("hooks", "install", "antigravity", expect=0)
+        self._git("add", ".agents/hooks.json")
+        self._git("commit", "-q", "-m", "add antigravity hooks")
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside, True)
+        wt = outside / "feature"
+        self._git("worktree", "add", "-q", str(wt), "-b", "feature")
+        self.assertFalse((wt / ".casefile").exists())
+        cf_hook = json.loads((wt / ".agents" / "hooks.json").read_text())["casefile"]
+        ss_cmd = cf_hook["SessionStart"][0]["command"]
+        p = subprocess.run(
+            ["sh", "-c", ss_cmd], cwd=wt / ".agents",
+            input=json.dumps({"conversationId": "wt-conv-1", "workspacePaths": [str(wt)]}),
+            capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        data = json.loads(p.stdout)
+        msg = data["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("casefile: test-case", msg)
+        self.assertTrue((self.dir / ".casefile" / "state" / "pulse-wt-conv-1").exists())
+
+    @unittest.skipUnless(shutil.which("git"), "git required")
+    def test_antigravity_hook_commands_resolve_subdir_store_from_worktree(self):
+        repo = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, repo, True)
+        (repo / "sub").mkdir()
+        self.cli("init", cwd=repo / "sub", expect=0)
+        self.cli("open", "Sub case", "--goal", "g", cwd=repo / "sub", expect=0)
+        self._git("init", "-q", cwd=repo)
+        self._git("add", "sub/.agents/hooks.json", cwd=repo)
+        self._git("commit", "-q", "-m", "init", cwd=repo)
+        wt = repo.parent / (repo.name + "-wt")
+        self.addCleanup(shutil.rmtree, wt, True)
+        self._git("worktree", "add", "-q", str(wt), "-b", "feature", cwd=repo)
+        cf_hook = json.loads((wt / "sub" / ".agents" / "hooks.json").read_text())["casefile"]
+        ss_cmd = cf_hook["SessionStart"][0]["command"]
+        p = subprocess.run(
+            ["sh", "-c", ss_cmd], cwd=wt / "sub" / ".agents",
+            input=json.dumps({"conversationId": "sub-conv-1", "workspacePaths": [str(wt)]}),
+            capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        data = json.loads(p.stdout)
+        msg = data["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("casefile: sub-case", msg)
 
 
 class CliUiTests(CliBase):
@@ -1987,6 +2095,114 @@ class LivenessPulseTests(CliBase):
         bodies = [e["body"] for e in self.log_entries() if e["type"] == "observation"]
         self.assertTrue(any("cargo test" in b for b in bodies), bodies)
 
+    def test_antigravity_session_start_injects_step_and_seeds_cursor(self):
+        out = self.hook("session_start.py", {
+            "conversationId": "agy-1",
+            "workspacePaths": [str(self.dir)],
+            "hookEventName": "SessionStart",
+        })
+        d = json.loads(out)
+        self.assertNotIn("systemMessage", d)
+        msg = d["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("casefile: test-case", msg)
+        self.assertTrue((self.dir / ".casefile" / "state" / "pulse-agy-1").exists())
+
+    def test_antigravity_session_start_no_active_case_outputs_empty_json(self):
+        (self.dir / ".casefile" / "active").unlink(missing_ok=True)
+        meta_path = self.dir / ".casefile" / "meta.json"
+        meta = json.loads(meta_path.read_text())
+        meta.pop("active_case", None)
+        meta_path.write_text(json.dumps(meta))
+        out = self.hook("session_start.py", {
+            "conversationId": "agy-none",
+            "workspacePaths": [str(self.dir)],
+        })
+        self.assertEqual(json.loads(out), {})
+
+    def test_antigravity_observe_records_test_and_failure_and_emits_empty_json(self):
+        for payload in (
+            {
+                "conversationId": "agy-2",
+                "toolCall": {
+                    "id": "toolu_01",
+                    "name": "run_command",
+                    "args": {"CommandLine": "pytest tests/test_foo.py"},
+                },
+                "stepIdx": 3,
+            },
+            {
+                "conversationId": "agy-2",
+                "toolCall": {
+                    "id": "toolu_02",
+                    "name": "run_command",
+                    "args": {"CommandLine": "ls /nope"},
+                },
+                "stepIdx": 4,
+                "error": "exit status 2",
+            },
+            {
+                "conversationId": "agy-2",
+                "toolCall": {
+                    "id": "toolu_03",
+                    "name": "run_command",
+                    "args": {"CommandLine": "echo hello"},
+                },
+                "stepIdx": 5,
+            },
+        ):
+            out = self.hook("observe.py", payload)
+            self.assertEqual(json.loads(out), {})
+        bodies = [e["body"] for e in self.log_entries() if e["type"] == "observation"]
+        self.assertTrue(any("pytest tests/test_foo.py" in b for b in bodies), bodies)
+        self.assertTrue(any("ls /nope" in b and "exit status 2" in b for b in bodies), bodies)
+        self.assertFalse(any("echo hello" in b for b in bodies), bodies)
+
+    def test_antigravity_stop_sweep_and_continuation_protocol(self):
+        env = dict(os.environ)
+        env.pop("CASEFILE_AUTHOR", None)
+        sweep = str(self.dir / ".casefile" / "hooks" / "sweep.py")
+        # First stop with NO_TOOL_CALL prompts using decision="continue" and author gemini
+        # (even without argv[1], auto-detected from Antigravity envelope).
+        p = subprocess.run(
+            [sys.executable, sweep], cwd=self.dir, capture_output=True, text=True,
+            env=env, input=json.dumps({
+                "conversationId": "agy-3",
+                "continuationActive": False,
+                "terminationReason": "NO_TOOL_CALL",
+            }))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        d = json.loads(p.stdout)
+        self.assertEqual(d["decision"], "continue")
+        self.assertIn("Secretary sweep", d["reason"])
+        self.assertIn("-a gemini", d["reason"])
+        # Non-NO_TOOL_CALL termination (e.g. USER_CANCELED, ERROR) never forces a sweep.
+        for reason in ("USER_CANCELED", "ERROR", "MAX_INVOCATIONS"):
+            out = self.hook("sweep.py", {
+                "conversationId": "agy-3",
+                "continuationActive": False,
+                "terminationReason": reason,
+            })
+            self.assertEqual(json.loads(out), {"decision": "allow"}, reason)
+        # Re-fire (continuationActive=True) advances cursor and allows stop (never loops).
+        self.hook("session_start.py", {"conversationId": "agy-3"})
+        self.add("-t", "note", "-a", "gemini", "filed during sweep")
+        out = self.hook("sweep.py", {
+            "conversationId": "agy-3",
+            "continuationActive": True,
+            "terminationReason": "NO_TOOL_CALL",
+        })
+        self.assertEqual(json.loads(out), {"decision": "allow"})
+        cursor = self.dir / ".casefile" / "state" / "pulse-agy-3"
+        self.assertEqual(int(cursor.read_text()), len(self.log_entries()))
+        # Quiet turn after marker allows stop cleanly with valid JSON.
+        self.add("-t", "note", "-a", "gemini", "secretary sweep: nothing unrecorded")
+        out = self.hook("sweep.py", {
+            "conversationId": "agy-3",
+            "continuationActive": False,
+            "terminationReason": "NO_TOOL_CALL",
+        })
+        self.assertEqual(json.loads(out), {"decision": "allow"})
+
 
 class CliChannelTests(CliBase):
     def _transcripts(self, session, models=("claude", "codex")):
@@ -2028,6 +2244,8 @@ class CliInitTests(CliBase):
         meta = json.loads((self.dir / ".casefile" / "meta.json").read_text())
         self.assertTrue(meta["cases"])  # a default case exists after init
         self.assertTrue((self.dir / ".claude" / "settings.json").exists())
+        self.assertTrue((self.dir / ".agents" / "hooks.json").exists())
+        self.assertTrue((self.dir / ".agents" / "skills" / "casefile" / "SKILL.md").exists())
         self.assertTrue((self.dir / ".casefile" / "hooks" / "sweep.py").exists())
         cfg = self.dir / ".codex-home" / "config.toml"
         self.assertIn("[[hooks.Stop]]", cfg.read_text())
@@ -2200,6 +2418,12 @@ class IdentityAndDiscoveryTests(CliBase):
         self.assertEqual(cf.normalize_author("grok47"), "grok")  # future versions
         self.assertEqual(cf.normalize_author("claude"), "claude")
         self.assertEqual(cf.normalize_author("claude-resume"), "claude")
+        self.assertEqual(cf.normalize_author("antigravity"), "gemini")
+        self.assertEqual(cf.normalize_author("agy"), "gemini")
+        self.assertEqual(cf.normalize_author("google"), "gemini")
+        self.assertEqual(cf.normalize_author("gemini-2.5"), "gemini")
+        self.assertEqual(cf.normalize_author("gemini4"), "gemini")
+        self.assertEqual(cf.normalize_author("gemini"), "gemini")
 
 
 class BootTests(CliBase):
