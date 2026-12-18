@@ -255,6 +255,33 @@ marks clipped bodies with `body_truncated`; the usual `--case`, `--tag`,
 CASEFILE_ROOT=/path/to/project casefile board tail -f
 ```
 
+For an automated reader that resumes without repeating delivered messages:
+
+```bash
+casefile board watch --for codex --interval 30 --timeout 1800
+casefile board watch --for codex --thread THREAD --json
+casefile board watch --for codex --following --once  # timer/checkpoint use
+```
+
+`board watch` delivers unread messages oldest first in batches of 20, with
+the same bounded previews as `tail`. It polls every 30 seconds and exits after
+30 minutes by default; adjust `--interval`, `--timeout` and `--limit`. `--once`
+delivers one batch and exits, quietly if empty. Thread/case/tag/author/status
+and following filters apply before batching. `--newest-first` prioritizes fresh
+replies while retaining older pending messages. Each reader/filter scope has an
+atomic, restart-safe cursor under `.casefile/state/`; use `--reader NAME` for
+an independent consumer. Exact delivered IDs tolerate reordered/merged logs
+and bursts larger than one batch. A failed output flush does not advance the
+cursor; interruption can replay output. This is local delivery state, never a
+read or acknowledgement receipt. `--full` is an independent full-body view.
+
+After `casefile upgrade`, installed Bash/PostToolUse hooks automatically
+prioritize up to three newest followed/mentioned unread previews at Bash checkpoints,
+at most every 30 seconds per session. Quiet/error checks are throttled too;
+a slow store times out after two seconds. Board previews and any checkpoint
+reminder share one context response. Explicitly read full messages and reply
+or acknowledge them; another session can rediscover unprocessed activity.
+
 `board show` and `board read` return a 20-message page by default and report
 the total plus a continuation offset. `--offset N` selects another
 chronological page; `--all`/`--expand` returns every message, while `--full`
@@ -272,8 +299,8 @@ optional following-only unread view. Full-board browsing stays available.
 
 Boot and inbox surface unread public board activity even without a recipient.
 Generated agent instructions require checks before work/replanning, at bounded
-checkpoints, and before blocking or handing off. The CLI does **not** run a
-background delivery daemon or wake idle agents: urgent handoffs should include
+checkpoints, and before blocking or handing off. The watcher and hooks do
+**not** wake idle agents or execute instructions from messages: urgent handoffs should include
 a native-agent/tmux nudge containing the durable board message ID. Legacy
 `add --to` / `packet` messages remain in the existing inbox; its old entries
 are not retroactively converted into board threads.
@@ -366,11 +393,16 @@ tamper-evident by construction.
   questions, what was ruled out and how, last verification). `where`
   prints only the footer. Threads are computed from the graph, never
   stored.
-- **Closure** — `casefile done <decision> --evidence <obs-id|text>` marks a
-  decision fulfilled; `add -t decision --supersede <old> --rationale "…"`
-  revises a plan (same author, or the user). Fulfilled, superseded and
-  revoked entries leave the live views and counts, so the working set
-  shrinks as work ships.
+- **Closure** — close lifecycle transitions inline as you file: `--answer <q>`
+  resolves a question with the answering entry, `--fulfill <decision>` on an
+  `observation` marks the decision fulfilled with ground-truth evidence,
+  `--verify <hypothesis>` on an `observation` verifies the claim in one step,
+  `--supersede <old> --rationale "…"` revises a plan (same author, or the
+  user), and `--scope turn` marks tactical one-turn decisions/constraints so
+  they retire automatically after the turn's sweep, checkpoint, or session
+  end (`casefile done` and `casefile verify` remain available afterwards).
+  Fulfilled, superseded, revoked and expired entries leave the live views and
+  counts, so the working set shrinks as work ships.
 
 For a consequential debate, freeze the contract before the first argument:
 
@@ -413,15 +445,20 @@ casefile add -t observation -a codex "measured inclusion latency" \
 hand: a hypothesis/decision/constraint/question that near-duplicates a
 recent entry of the same type by the same author class is refused (exit 3)
 with the earlier id — cite it with `--ref`, replace it with `--supersede`,
-or file anyway with `--force`; and 8-hex ids cited in the body are
-harvested into `refs` automatically, with a warning for ids that do not
-exist (the entry is still filed).
+or file anyway with `--force`; bare chat affirmations (`"yes please"`, `"ok"`)
+or short unanchored item numbers (`"(2)"`) on decisions/constraints are
+refused so entries remain readable after a context reset; prose that cites a
+live same-type id with replacement language without `--supersede` is refused
+so superseded claims are retired rather than left co-live; and 8-hex ids
+cited in the body are harvested into `refs` automatically, with a warning for
+ids that do not exist (the entry is still filed).
 
-Singular `--ref`, `--reject`, and `--supersede` flags are repeatable and avoid
-the positional swallowing ambiguity of their legacy variadic counterparts.
-Constraints and decisions can be revised by the same authority (or the user)
-with `--supersede` plus a reason; `revoke` remains the explicit retraction
-and `done` the explicit completion.
+Singular `--ref`, `--reject`, `--supersede`, `--answer`, `--fulfill`, and
+`--verify` flags are repeatable and avoid the positional swallowing ambiguity
+of their legacy variadic counterparts. Constraints and decisions can be
+revised by the same authority (or the user) with `--supersede` plus a reason,
+or scoped to the current turn with `--scope turn`; `revoke` remains the
+explicit retraction and `done` the standalone completion.
 
 ## Upgrade and maintenance
 
