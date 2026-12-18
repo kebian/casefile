@@ -68,26 +68,44 @@ class MessageboardTests(CliBase):
         self.assertIn("corrupt log line", self.cli("board", "tail", expect=1).err)
 
     def test_tail_follow_prints_new_message_once_and_ctrl_c_is_clean(self):
+        import queue
+        import threading
         p = self.post()
         env = {k: v for k, v in os.environ.items() if not k.startswith("CASEFILE_")}
         env["CASEFILE_SKIP_PIP"] = "1"
+        popen_kwargs = {}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         proc = subprocess.Popen([sys.executable, str(CASEFILE), "board", "tail", "-f", "--json"],
                                 cwd=self.dir, env=env, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True)
+                                stderr=subprocess.PIPE, text=True,
+                                encoding="utf-8", errors="replace", **popen_kwargs)
+        lines: queue.Queue[str] = queue.Queue()
+        def _reader():
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                lines.put(line)
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
         try:
-            self.assertTrue(select.select([proc.stdout], [], [], 5)[0], "initial output timed out")
-            self.assertEqual(json.loads(proc.stdout.readline())["id"], p["id"])
+            self.assertEqual(json.loads(lines.get(timeout=5))["id"], p["id"])
             r = self.rows("reply", p["id"], "New live message", "-a", "claude")
-            self.assertTrue(select.select([proc.stdout], [], [], 5)[0], "live output timed out")
-            self.assertEqual(json.loads(proc.stdout.readline())["id"], r["id"])
-            proc.send_signal(signal.SIGINT)
-            out, err = proc.communicate(timeout=3)
-            self.assertEqual((proc.returncode, out, err), (0, "", ""))
+            self.assertEqual(json.loads(lines.get(timeout=5))["id"], r["id"])
+            sig = signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT
+            proc.send_signal(sig)
+            proc.wait(timeout=3)
+            t.join(timeout=2)
+            err = proc.stderr.read() if proc.stderr else ""
+            self.assertEqual((proc.returncode, lines.empty(), err), (0, True, ""))
             self.assertFalse(any(board.payload(e).get("op") == "read" for e in self.log_entries()))
         finally:
             if proc.poll() is None:
                 proc.kill()
-            proc.communicate(timeout=3)
+            proc.wait(timeout=3)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
 
     def test_open_visibility_and_cross_author_reply(self):
         p = self.post("Gas mismatch", "Open to everyone", "codex", "--to", "grok-oracle")

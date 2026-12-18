@@ -451,6 +451,13 @@ def tail(cf, args):
     if root is None:
         cf.die("no .casefile found here or in any parent")
     seen, first, thread_id = set(), True, None
+    prev_sigbreak = None
+    if os.name == "nt":
+        import signal
+        if hasattr(signal, "SIGBREAK"):
+            def _on_break(_sig, _frame):
+                raise KeyboardInterrupt
+            prev_sigbreak = signal.signal(signal.SIGBREAK, _on_break)
     try:
         while True:
             entries = _tail_entries(cf, root)

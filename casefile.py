@@ -12,6 +12,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -328,11 +329,11 @@ def resolved_write_author(explicit: str | None = None) -> str:
 
 
 def load_meta(root: Path) -> dict:
-    return json.loads((root / DIR / META).read_text())
+    return json.loads((root / DIR / META).read_text(encoding="utf-8"))
 
 
 def save_meta(root: Path, meta: dict):
-    (root / DIR / META).write_text(json.dumps(meta, indent=2) + "\n")
+    (root / DIR / META).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
 
 def load_active(root: Path, meta: dict | None = None) -> str | None:
@@ -342,7 +343,7 @@ def load_active(root: Path, meta: dict | None = None) -> str | None:
     before this split."""
     p = root / DIR / ACTIVE
     if p.exists():
-        return p.read_text().strip() or None
+        return p.read_text(encoding="utf-8").strip() or None
     m = meta if meta is not None else load_meta(root)
     cid = m.get("active_case")
     if cid:
@@ -350,7 +351,7 @@ def load_active(root: Path, meta: dict | None = None) -> str | None:
     # Cross-machine cold boot: the pointer is untracked local state, so a
     # fresh clone has none — resume the last-touched case in the log itself.
     try:
-        for line in reversed((root / DIR / LOG).read_text().splitlines()):
+        for line in reversed((root / DIR / LOG).read_text(encoding="utf-8").splitlines()):
             if line.strip():
                 return json.loads(line)["case"]
     except (OSError, ValueError, KeyError):
@@ -359,7 +360,7 @@ def load_active(root: Path, meta: dict | None = None) -> str | None:
 
 
 def save_active(root: Path, cid: str | None):
-    (root / DIR / ACTIVE).write_text((cid or "") + "\n")
+    (root / DIR / ACTIVE).write_text((cid or "") + "\n", encoding="utf-8")
 
 
 # ---------------------------------------------------------- persistence
@@ -620,12 +621,12 @@ def _read_entries_local(root: Path) -> list[dict]:
     # Fast path: one json.loads per non-blank line. Any decode error falls
     # through to the numbered scan below so the corrupt line is reported.
     try:
-        with path.open() as f:
+        with path.open(encoding="utf-8") as f:
             return [json.loads(line) for line in f if not line.isspace()]
     except json.JSONDecodeError:
         pass
     out = []
-    with path.open() as f:
+    with path.open(encoding="utf-8") as f:
         for n, line in enumerate(f, 1):
             line = line.strip()
             if not line:
@@ -639,7 +640,7 @@ def _read_entries_local(root: Path) -> list[dict]:
 
 def _append_entries_local(root: Path, batch: list[dict]) -> None:
     with LogLock(root):
-        with (root / DIR / LOG).open("a") as f:
+        with (root / DIR / LOG).open("a", encoding="utf-8") as f:
             for entry in batch:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
             f.flush()
@@ -5154,7 +5155,7 @@ def _cli(root):
     if local.exists():
         return [sys.executable, str(local)]
     try:
-        p = Path((root / ".casefile" / "cli").read_text().strip())
+        p = Path((root / ".casefile" / "cli").read_text(encoding="utf-8").strip())
         if p.is_file():
             return [sys.executable, str(p)]
     except OSError:
@@ -5179,7 +5180,7 @@ def _maintenance_due(root, now=None, interval=MAINTENANCE_INTERVAL_S):
         pass
     try:
         stamp.parent.mkdir(parents=True, exist_ok=True)
-        stamp.write_text(str(now))
+        stamp.write_text(str(now), encoding="utf-8")
         import os
         os.utime(stamp, (now, now))
     except OSError:
@@ -5251,6 +5252,12 @@ def _observe(hook):
 
 
 def main():
+    for _s in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(_s, "reconfigure"):
+            try:
+                _s.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     hook = json.loads(sys.stdin.read())
     is_agy = _is_antigravity(hook)
     try:
@@ -5352,12 +5359,15 @@ def _is_antigravity(hook) -> bool:
 def _cli_display(root):
     """The invocation to tell the model: repo-root copy, then the
     .casefile/cli pointer the installer records, then PATH."""
+    import shutil
     if (root / "casefile.py").exists():
-        return "python3 casefile.py"
+        return "python casefile.py" if os.name == "nt" else "python3 casefile.py"
+    if os.name == "nt" and shutil.which("casefile"):
+        return "casefile"
     try:
-        p = Path((root / ".casefile" / "cli").read_text().strip())
+        p = Path((root / ".casefile" / "cli").read_text(encoding="utf-8").strip())
         if p.is_file():
-            return f"python3 {p}"
+            return f'python "{p}"' if os.name == "nt" else f"python3 {p}"
     except OSError:
         pass
     return "casefile"
@@ -5400,7 +5410,7 @@ def raw_lines(path: Path) -> list[str]:
     """Every non-empty log line, unparsed (the pulse only decodes its delta)."""
     if not path.exists():
         return []
-    return [l for l in path.read_text().splitlines() if l.strip()]
+    return [l for l in path.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
 
 
 def tail_lines(path: Path, n: int) -> list[str]:
@@ -5447,7 +5457,7 @@ def _stamp(root: Path):
     CLI records that outcome as a state stamp instead of a note entry, so
     the log tail alone would keep re-prompting after a quiet sweep."""
     try:
-        return json.loads((root / ".casefile" / "state" / "sweep-stamp.json").read_text())
+        return json.loads((root / ".casefile" / "state" / "sweep-stamp.json").read_text(encoding="utf-8"))
     except Exception:
         return None
 
@@ -5498,13 +5508,13 @@ def pulse(root: Path, session_id: str, emit: bool = True):
     cur_dir.mkdir(parents=True, exist_ok=True)
     cursor = cur_dir / f"pulse-{session_id or 'default'}"
     try:
-        seen = int(cursor.read_text())
+        seen = int(cursor.read_text(encoding="utf-8"))
     except Exception:
         seen = total  # first look: establish the baseline, report nothing
     delta = _parse(lines[seen:total] if 0 <= seen <= total else lines)
     # advance the cursor first (atomic) — suppressed pulses still count as seen
     tmp = cursor.with_suffix(".tmp")
-    tmp.write_text(str(total))
+    tmp.write_text(str(total), encoding="utf-8")
     os.replace(tmp, cursor)
     if not emit or not delta:
         return
@@ -5547,6 +5557,12 @@ def _run(hook, is_agy: bool):
 
 
 def main():
+    for _s in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(_s, "reconfigure"):
+            try:
+                _s.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     hook = json.load(sys.stdin)
     is_agy = _is_antigravity(hook)
     try:
@@ -5564,9 +5580,9 @@ def _active_case(root: Path) -> str | None:
     .casefile/active file, with a legacy fallback to meta.json."""
     ap = root / ".casefile" / "active"
     if ap.exists():
-        return ap.read_text().strip() or None
+        return ap.read_text(encoding="utf-8").strip() or None
     try:
-        return json.loads((root / ".casefile" / "meta.json").read_text()).get("active_case")
+        return json.loads((root / ".casefile" / "meta.json").read_text(encoding="utf-8")).get("active_case")
     except Exception:
         return None
 
@@ -5610,14 +5626,14 @@ def _is_antigravity(hook) -> bool:
 def _run(hook) -> str | None:
     root = Path(__file__).resolve().parents[2]
     cf = root / ".casefile"
-    entries = [l for l in (cf / "log.jsonl").read_text().splitlines() if l.strip()] \
+    entries = [l for l in (cf / "log.jsonl").read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()] \
         if (cf / "log.jsonl").exists() else []
     active = None
     if (cf / "active").exists():
-        active = (cf / "active").read_text().strip() or None
+        active = (cf / "active").read_text(encoding="utf-8").strip() or None
     if not active:
         try:
-            active = json.loads((cf / "meta.json").read_text()).get("active_case")
+            active = json.loads((cf / "meta.json").read_text(encoding="utf-8")).get("active_case")
         except Exception:
             return None
     if not active:
@@ -5640,7 +5656,7 @@ def _run(hook) -> str | None:
     state = cf / "state"
     state.mkdir(parents=True, exist_ok=True)
     tmp = state / f"pulse-{sid}.tmp"
-    tmp.write_text(str(len(parsed)))
+    tmp.write_text(str(len(parsed)), encoding="utf-8")
     os.replace(tmp, state / f"pulse-{sid}")
     author = (os.environ.get("CASEFILE_AUTHOR") or "").strip()
     if author:
@@ -5654,6 +5670,12 @@ def _run(hook) -> str | None:
 
 
 def main():
+    for _s in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(_s, "reconfigure"):
+            try:
+                _s.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     hook = json.load(sys.stdin)
     is_agy = _is_antigravity(hook)
     try:
@@ -5892,6 +5914,43 @@ all-or-nothing; each imported entry echoes.
    preserve the differential as-is.
 '''
 
+def _win_hook_cmd(script: str, *extra_args: str,
+                  env_base: str | None = None,
+                  rel_prefix: str = "",
+                  noop_json: str | None = None,
+                  worktree_fallback: bool = False) -> str:
+    """Build a cmd.exe-safe `python -c "..."` hook command with no inner double quotes."""
+    argv_tail = "".join(f",{a!r}" for a in extra_args)
+    if env_base:
+        p_init = f"b=os.environ.get({env_base!r},'.');p=os.path.join(b,{script!r})"
+    else:
+        p_init = f"p={rel_prefix + script!r}"
+    imports = "json,os,runpy,shutil,subprocess,sys" if worktree_fallback else "os,runpy,sys"
+    wt = ""
+    if worktree_fallback:
+        wt = (
+            ";d=(not os.path.isfile(p)) and shutil.which('git') and "
+            "subprocess.run(['git','rev-parse','--git-common-dir'],capture_output=True,text=True)"
+            ";s=d and d.returncode==0 and d.stdout.strip() and "
+            "subprocess.run(['git','rev-parse','--show-prefix'],capture_output=True,text=True)"
+            f";p=os.path.join(os.path.dirname(os.path.abspath(d.stdout.strip())),"
+            f"s.stdout.strip().removesuffix('.agents/'),{script!r}) "
+            "if (s and s.returncode==0) else p"
+        )
+    if noop_json is not None:
+        noop_obj = json.loads(noop_json)
+        action = (
+            f"runpy.run_path(p,run_name='__main__') if os.path.isfile(p) "
+            f"else print(json.dumps({noop_obj!r}))"
+        )
+        if "json," not in imports:
+            imports = "json," + imports
+    else:
+        action = "os.path.isfile(p) and runpy.run_path(p,run_name='__main__')"
+    code = f"import {imports};{p_init}{wt};p=os.path.abspath(p);sys.argv=[p{argv_tail}];{action}"
+    return f'python -c "{code}"'
+
+
 def _guarded(script: str) -> str:
     """A hook command that no-ops silently when the store is absent (P9).
 
@@ -5902,6 +5961,8 @@ def _guarded(script: str) -> str:
     *every* tool call. Test first and `exit 0`; `exec` on the happy path so a
     real run keeps the script's own status (the Stop gate blocks by design).
     """
+    if os.name == "nt":
+        return _win_hook_cmd(script, env_base="CLAUDE_PROJECT_DIR")
     p = f'"$CLAUDE_PROJECT_DIR/{script}"'
     return f'test -f {p} || exit 0; exec python3 {p}'
 
@@ -5914,11 +5975,11 @@ CLAUDE_HOOKS = [  # event, matcher, command, timeout
 
 
 def _write_if_changed(path: Path, content: str) -> str:
-    if path.exists() and path.read_text() == content:
+    if path.exists() and path.read_text(encoding="utf-8") == content:
         return "unchanged"
     verb = "updated" if path.exists() else "wrote"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content)
+    path.write_text(content, encoding="utf-8")
     return verb
 
 
@@ -6060,10 +6121,37 @@ def codex_home() -> Path:
     return Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
 
 
+def codex_hooks_toml() -> str:
+    """Platform-appropriate Codex global hooks block."""
+    if os.name != "nt":
+        return CODEX_HOOKS_TOML
+    ss = json.dumps(_win_hook_cmd(".casefile/hooks/session_start.py"))
+    obs = json.dumps(_win_hook_cmd(".casefile/hooks/observe.py"))
+    sw = json.dumps(_win_hook_cmd(".casefile/hooks/sweep.py", "codex"))
+    return (
+        "[[hooks.SessionStart]]\n"
+        "[[hooks.SessionStart.hooks]]\n"
+        'type = "command"\n'
+        f"command = {ss}\n"
+        "timeout = 10\n\n"
+        "[[hooks.PostToolUse]]\n"
+        'matcher = "Bash"\n'
+        "[[hooks.PostToolUse.hooks]]\n"
+        'type = "command"\n'
+        f"command = {obs}\n"
+        "timeout = 15\n\n"
+        "[[hooks.Stop]]\n"
+        "[[hooks.Stop.hooks]]\n"
+        'type = "command"\n'
+        f"command = {sw}\n"
+        "timeout = 10"
+    )
+
+
 def _managed_block(path: Path, begin: str, end: str, body: str) -> str:
     """Idempotently install/refresh a marker-delimited block in a text file
     we don't own. Everything outside the markers is preserved verbatim."""
-    text = path.read_text() if path.exists() else ""
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
     block = f"{begin}\n{body}\n{end}\n"
     if begin in text and end in text:
         pre, rest = text.split(begin, 1)
@@ -6075,7 +6163,7 @@ def _managed_block(path: Path, begin: str, end: str, body: str) -> str:
         return "unchanged"
     verb = "updated" if path.exists() else "wrote"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(new)
+    path.write_text(new, encoding="utf-8")
     return verb
 
 
@@ -6084,7 +6172,11 @@ def cli_invocation(root: Path) -> str:
     exists, else the absolute path of this installed casefile.py (which the
     installer also records in .casefile/cli for the hooks)."""
     if (root / "casefile.py").exists():
-        return "python3 casefile.py"
+        return "python casefile.py" if os.name == "nt" else "python3 casefile.py"
+    if os.name == "nt":
+        if shutil.which("casefile"):
+            return "casefile"
+        return f'python "{Path(__file__).resolve()}"'
     return f"python3 {Path(__file__).resolve()}"
 
 
@@ -6122,7 +6214,9 @@ def cli_invocation_shared(root: Path) -> str:
     existed or a store outside git. The text never depends on the
     installing machine's git state, and neither lookup depends on PATH."""
     if (root / "casefile.py").exists():
-        return "python3 casefile.py"
+        return "python casefile.py" if os.name == "nt" else "python3 casefile.py"
+    if os.name == "nt":
+        return "casefile"
     return f'python3 "$(git config {GIT_CONFIG_CLI} || cat .casefile/cli)"'
 
 
@@ -6144,12 +6238,12 @@ def _install_hook_scripts(root: Path):
 
 def _install_claude(root: Path):
     sp = root / ".claude" / "settings.json"
-    settings = json.loads(sp.read_text()) if sp.exists() else {}
+    settings = json.loads(sp.read_text(encoding="utf-8")) if sp.exists() else {}
     changed = [_ensure_hook(settings, ev, m, cmd, t)
                for ev, m, cmd, t in CLAUDE_HOOKS]
     if any(changed):
         sp.parent.mkdir(parents=True, exist_ok=True)
-        sp.write_text(json.dumps(settings, indent=2) + "\n")
+        sp.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
         print(f"updated: .claude/settings.json ({sum(changed)} hook(s) wired)")
     else:
         print("unchanged: .claude/settings.json (hooks already wired)")
@@ -6167,7 +6261,7 @@ def _install_agents_md(root: Path):
 def _install_codex(root: Path):
     cfg = codex_home() / "config.toml"
     verb = _managed_block(cfg, CODEX_HOOKS_BEGIN, CODEX_HOOKS_END,
-                          CODEX_HOOKS_TOML)
+                          codex_hooks_toml())
     print(f"{verb}: {cfg} (global block; dispatches per-project)")
     print("note: codex hook trust is per-hook and one-time — run `codex`, "
           "open /hooks, and trust the casefile hooks (headless runs can pass "
@@ -6183,6 +6277,11 @@ def _guarded_antigravity(script: str, *extra_args: str,
     worktree where `.casefile/` is not checked out. When the store is absent
     altogether, emits `noop_json` and exits 0 so Antigravity sees valid JSON (P9).
     """
+    if os.name == "nt":
+        return _win_hook_cmd(
+            script, *extra_args,
+            rel_prefix="../", noop_json=noop_json, worktree_fallback=True,
+        )
     args = "".join(f" {a}" for a in extra_args)
     return (
         f'p=../{script}; '
@@ -6244,7 +6343,7 @@ def _antigravity_hook_entry(existing: dict | None = None) -> dict:
 
 def _install_antigravity(root: Path):
     hp = root / ".agents" / "hooks.json"
-    cfg = json.loads(hp.read_text()) if hp.exists() else {}
+    cfg = json.loads(hp.read_text(encoding="utf-8")) if hp.exists() else {}
     desired = _antigravity_hook_entry(cfg.get("casefile"))
     if cfg.get("casefile") == desired:
         print("unchanged: .agents/hooks.json (hooks already wired)")
@@ -6252,7 +6351,7 @@ def _install_antigravity(root: Path):
         verb = "updated" if hp.exists() else "wrote"
         cfg["casefile"] = desired
         hp.parent.mkdir(parents=True, exist_ok=True)
-        hp.write_text(json.dumps(cfg, indent=2) + "\n")
+        hp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         print(f"{verb}: .agents/hooks.json (3 hook(s) wired)")
     skill_rel = ".agents/skills/casefile/SKILL.md"
     skill_body = (
@@ -6333,8 +6432,8 @@ def install_cli_symlink(bin_dir: Path | None = None, *, force: bool = False) -> 
     if is_win:
         link = bdir / "casefile.cmd"
         body = (
-            f"@echo off\r\n"
-            f"python \"{src}\" %*\r\n"
+            f"@echo off\n"
+            f"\"{sys.executable}\" \"{src}\" %*\n"
         )
         if link.exists() and not force:
             old = link.read_text(encoding="utf-8", errors="replace")
@@ -6344,8 +6443,9 @@ def install_cli_symlink(bin_dir: Path | None = None, *, force: bool = False) -> 
             if "casefile" not in old.lower() and not force:
                 die(f"{link} exists and does not look like a casefile shim "
                     f"(pass --force-link to overwrite)")
+        existed = link.exists()
         link.write_text(body, encoding="utf-8")
-        action = "wrote" if not link.exists() else "updated"
+        action = "updated" if existed else "wrote"
         return {"path": str(link), "action": action, "target": str(src),
                 "bin_dir": str(bdir)}
 
@@ -6527,7 +6627,15 @@ def ui_prepare(root: Path):
 def _switch_channel(p: dict, target: Path):
     tmp = p["dir"] / ".active.tmp"
     tmp.unlink(missing_ok=True)
-    tmp.symlink_to(os.path.relpath(target, p["dir"]))
+    try:
+        tmp.symlink_to(os.path.relpath(target, p["dir"]))
+    except OSError:
+        if os.name != "nt":
+            raise
+        try:
+            os.link(target, tmp)
+        except OSError:
+            shutil.copy2(target, tmp)
     tmp.replace(p["active"])  # atomic ln -sfn; tail -F follows the name
 
 
@@ -7159,7 +7267,17 @@ def _cheatsheet_markdown() -> str:
     return "\n".join(lines)
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main():
+    _configure_utf8_stdio()
     args = build_parser().parse_args()
     ensure_dotenv_loaded()
     args.fn(args)

@@ -459,8 +459,9 @@ class DriverTests(SpitballBase):
                             for c in journal["calls"]))
         self.assertTrue(any(row["kind"] == "alternative_x_criterion"
                             for row in manifest["coverage_rows"]))
-        self.assertEqual(Path(r["journal"]).stat().st_mode & 0o777, 0o600)
-        self.assertEqual(Path(r["manifest"]).stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(Path(r["journal"]).stat().st_mode & 0o777, 0o600)
+            self.assertEqual(Path(r["manifest"]).stat().st_mode & 0o777, 0o600)
         self.assertEqual(r["finalization"]["status"], "blocked")
 
     def test_driver_finalizes_only_exact_reviewed_candidate(self):
@@ -702,7 +703,7 @@ class KillTest(SpitballBase):
              "--fake-script", s, "--turns", "3"],
             cwd=self.dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(2)  # driver is inside the slow fake turn
-        os.kill(p.pid, signal.SIGKILL)
+        p.kill()
         p.wait()
         sessions = sorted(
             p for p in (self.dir / ".casefile" / "transcripts").iterdir()

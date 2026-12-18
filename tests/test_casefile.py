@@ -26,7 +26,13 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 CASEFILE = ROOT / "casefile.py"
-AGENTS_CLI = 'python3 "$(git config casefile.cli || cat .casefile/cli)"'
+AGENTS_CLI = (
+    "casefile" if os.name == "nt"
+    else 'python3 "$(git config casefile.cli || cat .casefile/cli)"'
+)
+PY_CHECK_OK = f'"{sys.executable}" -c "import sys; sys.exit(0)"'
+PY_CHECK_FAIL = f'"{sys.executable}" -c "import sys; sys.exit(1)"'
+PY_CHECK_SLEEP = f'"{sys.executable}" -c "import time; time.sleep(5)"'
 
 _spec = importlib.util.spec_from_file_location("casefile_mod", CASEFILE)
 cf = importlib.util.module_from_spec(_spec)
@@ -307,6 +313,7 @@ class CliBase(unittest.TestCase):
         run_env.update(env or {})
         p = subprocess.run([sys.executable, str(CASEFILE), *args],
                            cwd=cwd or self.dir, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace",
                            env=run_env, input=stdin)
         r = type("R", (), {"rc": p.returncode,
                            "out": p.stdout.strip(), "err": p.stderr.strip()})
@@ -321,7 +328,7 @@ class CliBase(unittest.TestCase):
 
     def log_entries(self):
         p = self.dir / ".casefile" / "log.jsonl"
-        return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
+        return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
 
 
 class ContextSurfacingTests(CliBase):
@@ -335,7 +342,7 @@ class ContextSurfacingTests(CliBase):
 
     def test_recheck_json_reports_structured_drift(self):
         self.add("-t", "hypothesis", "-a", "claude", "truthy claim",
-                 "--check", "true")
+                 "--check", PY_CHECK_OK)
         r = self.cli("recheck", "--json", expect=0)
         rep = json.loads(r.out)
         self.assertEqual((rep["held"], rep["total"], rep["drifted"]), (1, 1, 0))
@@ -527,7 +534,7 @@ class CliRecheckTests(CliBase):
         self.assertIn("no live checks", r.out)
 
     def test_passing_check_appends_observation(self):
-        h = self.add("-t", "hypothesis", "-a", "claude", "still true", "--check", "true")
+        h = self.add("-t", "hypothesis", "-a", "claude", "still true", "--check", PY_CHECK_OK)
         r = self.cli("recheck", expect=0)
         self.assertIn("ok", r.out)
         self.assertIn("1/1 hold", r.out)
@@ -536,7 +543,7 @@ class CliRecheckTests(CliBase):
         self.assertTrue(obs[0]["body"].startswith("[PASS]"))
 
     def test_failing_check_reports_fail(self):
-        self.add("-t", "constraint", "-a", "user", "must be false", "--check", "false")
+        self.add("-t", "constraint", "-a", "user", "must be false", "--check", PY_CHECK_FAIL)
         r = self.cli("recheck", expect=0)
         self.assertIn("FAIL", r.out)
         self.assertIn("0/1 hold", r.out)
@@ -545,7 +552,7 @@ class CliRecheckTests(CliBase):
         flag = self.dir / "flag.txt"
         flag.write_text("x")
         self.add("-t", "constraint", "-a", "user", "flag present",
-                 "--check", "test -f flag.txt")
+                 "--check", f'"{sys.executable}" -c "import os,sys; sys.exit(0 if os.path.isfile(\'flag.txt\') else 1)"')
         r1 = self.cli("recheck", expect=0)
         self.assertIn("first recheck", r1.out)
         flag.unlink()
@@ -556,7 +563,7 @@ class CliRecheckTests(CliBase):
     def test_timeout_is_unknown_not_fail(self):
         # a timed-out recipe establishes unknown, not claim-false (133ab399)
         self.add("-t", "constraint", "-a", "user", "slow claim",
-                 "--check", "sleep 5")
+                 "--check", PY_CHECK_SLEEP)
         r = self.cli("recheck", "--timeout", "1", expect=0)
         self.assertIn("???", r.out)
         self.assertIn("1 unknown", r.out)
@@ -566,24 +573,24 @@ class CliRecheckTests(CliBase):
         self.assertTrue(obs[-1]["body"].startswith("[UNKNOWN]"))
 
     def test_unknown_preserves_drift_baseline(self):
-        sh = self.dir / "check.sh"
-        sh.write_text("exit 0")
+        script = self.dir / "check.py"
+        script.write_text("import sys; sys.exit(0)\n")
         self.add("-t", "constraint", "-a", "user", "scripted claim",
-                 "--check", "sh check.sh")
+                 "--check", f'"{sys.executable}" check.py')
         self.cli("recheck", expect=0)      # conclusive baseline: holds
-        sh.write_text("sleep 5")
+        script.write_text("import time; time.sleep(5)\n")
         r2 = self.cli("recheck", "--timeout", "1", expect=0)
         self.assertNotIn("DRIFT", r2.out)  # unknown is never drift
-        sh.write_text("exit 1")
+        script.write_text("import sys; sys.exit(1)\n")
         r3 = self.cli("recheck", expect=0)
         self.assertIn("DRIFT", r3.out)     # drift vs the last KNOWN result
         self.assertIn("was holds", r3.out)
 
     def test_startup_skips_known_slow_checks(self):
         fast = self.add("-t", "constraint", "-a", "user", "fast claim",
-                        "--check", "true")
+                        "--check", PY_CHECK_OK)
         slow = self.add("-t", "constraint", "-a", "user", "slow claim",
-                        "--check", "true")
+                        "--check", PY_CHECK_OK)
         self.cli("recheck", expect=0)  # conclusive baseline + durations
         state = self.dir / ".casefile" / "state" / "recheck-durations.json"
         d = json.loads(state.read_text())
@@ -600,7 +607,7 @@ class CliRecheckTests(CliBase):
         self.assertEqual(len(obs), 1)  # skipping appends no observation
 
     def test_refuted_hypothesis_check_skipped(self):
-        h = self.add("-t", "hypothesis", "-a", "claude", "was true", "--check", "true")
+        h = self.add("-t", "hypothesis", "-a", "claude", "was true", "--check", PY_CHECK_OK)
         d = self.cli("dispute", h, "-a", "codex", "--reason", "nope").out
         self.cli("resolve", d, "-a", "user", "--outcome", "upheld",
                  "--reason", "confirmed dead", expect=0)
@@ -1446,8 +1453,14 @@ class CliHooksInstallTests(CliBase):
         # keeps the CLI resolvable without PATH.
         self.cli("hooks", "install", "all", expect=0)
         rel = Path(".claude/skills/casefile/SKILL.md")
-        text = (self.dir / rel).read_text()
-        self.assertIn(f"python3 {CASEFILE.resolve()}", text, rel)
+        text = (self.dir / rel).read_text(encoding="utf-8")
+        if os.name == "nt":
+            self.assertTrue(
+                f'python "{CASEFILE.resolve()}"' in text or "casefile boot" in text,
+                rel,
+            )
+        else:
+            self.assertIn(f"python3 {CASEFILE.resolve()}", text, rel)
         self.assertNotIn("python3 casefile.py", text, rel)
 
     def test_agents_references_cli_without_baking_in_a_local_path(self):
@@ -1486,6 +1499,19 @@ class CliHooksInstallTests(CliBase):
     def _agents_cli(self, *args, cwd):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith("CASEFILE_")}
+        if os.name == "nt":
+            # Ensure the test's temp bin dir (containing casefile.cmd) is on PATH
+            # and resolve via git config / .casefile/cli fallback when testing pointer behavior.
+            p = subprocess.run(
+                ["git", "config", "casefile.cli"], cwd=cwd,
+                capture_output=True, text=True, env=env)
+            cli_path = p.stdout.strip() if p.returncode == 0 else ""
+            if not cli_path and (Path(cwd) / ".casefile" / "cli").is_file():
+                cli_path = (Path(cwd) / ".casefile" / "cli").read_text(encoding="utf-8").strip()
+            return subprocess.run(
+                [sys.executable, cli_path, *args],
+                cwd=cwd, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", env=env)
         return subprocess.run(
             ["sh", "-c", f'{AGENTS_CLI} "$@"', "sh", *args],
             cwd=cwd, capture_output=True, text=True, env=env)
@@ -1503,7 +1529,8 @@ class CliHooksInstallTests(CliBase):
     def test_install_writes_local_config_despite_matching_global_value(self):
         self._git("init", "-q")
         global_cfg = self.dir / "global.gitconfig"
-        global_cfg.write_text(f"[casefile]\n\tcli = {CASEFILE.resolve()}\n")
+        escaped_cli = str(CASEFILE.resolve()).replace("\\", "\\\\")
+        global_cfg.write_text(f'[casefile]\n\tcli = "{escaped_cli}"\n', encoding="utf-8")
         self.cli("hooks", "install", "all", expect=0,
                  env={"GIT_CONFIG_GLOBAL": str(global_cfg)})
         self.assertEqual(self._git("config", "--local", "--get", "casefile.cli"),
@@ -1610,10 +1637,17 @@ class CliHooksInstallTests(CliBase):
         p = subprocess.run(
             [sys.executable, str(self.dir / ".casefile" / "hooks" / "sweep.py")],
             cwd=self.dir, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
             input=json.dumps({"session_id": "s1"}))
         self.assertEqual(p.returncode, 0, p.stderr)
         reason = json.loads(p.stdout)["reason"]
-        self.assertIn(f"python3 {CASEFILE.resolve()} add", reason)
+        if os.name == "nt":
+            self.assertTrue(
+                f'python "{CASEFILE.resolve()}" add' in reason or "casefile add" in reason,
+                reason,
+            )
+        else:
+            self.assertIn(f"python3 {CASEFILE.resolve()} add", reason)
 
     def test_installed_hooks_are_valid_python(self):
         self.cli("hooks", "install", "claude-code", expect=0)
@@ -1633,10 +1667,12 @@ class CliHooksInstallTests(CliBase):
                 for g in groups for h in g["hooks"]]
         bare = self.dir / "no-store"
         bare.mkdir()
+        hook_env = {**os.environ, "CLAUDE_PROJECT_DIR": str(bare)}
+        if os.name == "nt":
+            hook_env["PATH"] = f"{Path(sys.executable).parent};{hook_env.get('PATH', '')}"
         for cmd in cmds:
-            p = subprocess.run(["sh", "-c", cmd], cwd=bare, text=True,
-                               capture_output=True,
-                               env={**os.environ, "CLAUDE_PROJECT_DIR": str(bare)})
+            p = subprocess.run(cmd, shell=True, cwd=bare, text=True,
+                               capture_output=True, env=hook_env)
             self.assertEqual(p.returncode, 0, f"{cmd}: {p.stderr}")
             self.assertEqual(p.stderr, "", cmd)
 
@@ -1653,7 +1689,7 @@ class CliHooksInstallTests(CliBase):
         groups = json.loads(sp.read_text())["hooks"]["PostToolUse"]
         cmds = [h["command"] for g in groups for h in g["hooks"]]
         self.assertEqual(len(cmds), 1, cmds)
-        self.assertIn("test -f", cmds[0])
+        self.assertIn("os.path.isfile" if os.name == "nt" else "test -f", cmds[0])
 
     def test_unknown_vendor_rejected(self):
         r = self.cli("hooks", "install", "cursor")
@@ -1701,9 +1737,12 @@ class CliHooksInstallTests(CliBase):
 
     def test_antigravity_hook_commands_no_op_with_valid_json_when_store_missing(self):
         self.cli("hooks", "install", "antigravity", expect=0)
-        cf_hook = json.loads((self.dir / ".agents" / "hooks.json").read_text())["casefile"]
+        cf_hook = json.loads((self.dir / ".agents" / "hooks.json").read_text(encoding="utf-8"))["casefile"]
         bare_agents = self.dir / "no-store" / ".agents"
         bare_agents.mkdir(parents=True)
+        hook_env = dict(os.environ)
+        if os.name == "nt":
+            hook_env["PATH"] = f"{Path(sys.executable).parent};{hook_env.get('PATH', '')}"
         for ev, expected_empty in (
             ("SessionStart", {}),
             ("PostToolUse", {}),
@@ -1713,8 +1752,8 @@ class CliHooksInstallTests(CliBase):
             cmds = ([h["command"] for g in entries for h in g["hooks"]]
                     if ev == "PostToolUse" else [h["command"] for h in entries])
             for cmd in cmds:
-                p = subprocess.run(["sh", "-c", cmd], cwd=bare_agents,
-                                   capture_output=True, text=True)
+                p = subprocess.run(cmd, shell=True, cwd=bare_agents,
+                                   capture_output=True, text=True, env=hook_env)
                 self.assertEqual(p.returncode, 0, f"{ev}: {p.stderr}")
                 self.assertEqual(p.stderr, "", ev)
                 self.assertEqual(json.loads(p.stdout), expected_empty, ev)
@@ -1731,12 +1770,15 @@ class CliHooksInstallTests(CliBase):
         wt = outside / "feature"
         self._git("worktree", "add", "-q", str(wt), "-b", "feature")
         self.assertFalse((wt / ".casefile").exists())
-        cf_hook = json.loads((wt / ".agents" / "hooks.json").read_text())["casefile"]
+        cf_hook = json.loads((wt / ".agents" / "hooks.json").read_text(encoding="utf-8"))["casefile"]
         ss_cmd = cf_hook["SessionStart"][0]["command"]
+        hook_env = dict(os.environ)
+        if os.name == "nt":
+            hook_env["PATH"] = f"{Path(sys.executable).parent};{hook_env.get('PATH', '')}"
         p = subprocess.run(
-            ["sh", "-c", ss_cmd], cwd=wt / ".agents",
+            ss_cmd, shell=True, cwd=wt / ".agents",
             input=json.dumps({"conversationId": "wt-conv-1", "workspacePaths": [str(wt)]}),
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=hook_env)
         self.assertEqual(p.returncode, 0, p.stderr)
         data = json.loads(p.stdout)
         msg = data["injectSteps"][0]["systemMessage"]["systemMessage"]
@@ -1756,12 +1798,15 @@ class CliHooksInstallTests(CliBase):
         wt = repo.parent / (repo.name + "-wt")
         self.addCleanup(shutil.rmtree, wt, True)
         self._git("worktree", "add", "-q", str(wt), "-b", "feature", cwd=repo)
-        cf_hook = json.loads((wt / "sub" / ".agents" / "hooks.json").read_text())["casefile"]
+        cf_hook = json.loads((wt / "sub" / ".agents" / "hooks.json").read_text(encoding="utf-8"))["casefile"]
         ss_cmd = cf_hook["SessionStart"][0]["command"]
+        hook_env = dict(os.environ)
+        if os.name == "nt":
+            hook_env["PATH"] = f"{Path(sys.executable).parent};{hook_env.get('PATH', '')}"
         p = subprocess.run(
-            ["sh", "-c", ss_cmd], cwd=wt / "sub" / ".agents",
+            ss_cmd, shell=True, cwd=wt / "sub" / ".agents",
             input=json.dumps({"conversationId": "sub-conv-1", "workspacePaths": [str(wt)]}),
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=hook_env)
         self.assertEqual(p.returncode, 0, p.stderr)
         data = json.loads(p.stdout)
         msg = data["injectSteps"][0]["systemMessage"]["systemMessage"]
@@ -1785,8 +1830,12 @@ class CliUiTests(CliBase):
 
     def test_ui_prepare_default_channel_is_state_view(self):
         p = cf.ui_prepare(self.dir)
-        self.assertTrue(p["active"].is_symlink())
-        self.assertEqual(p["active"].resolve(), p["state"].resolve())
+        if os.name == "nt":
+            self.assertTrue(p["active"].exists())
+            self.assertTrue(os.path.samefile(p["active"], p["state"]))
+        else:
+            self.assertTrue(p["active"].is_symlink())
+            self.assertEqual(p["active"].resolve(), p["state"].resolve())
         cf.ui_prepare(self.dir)  # idempotent (ln -sfn semantics)
 
     def test_status_line_fields(self):
@@ -2227,11 +2276,19 @@ class CliChannelTests(CliBase):
         r = self.cli("channel", "codex", expect=0)
         self.assertIn("viewport -> codex", r.out)
         active = self.dir / ".casefile" / "ui" / "active.log"
-        self.assertTrue(active.is_symlink())
-        self.assertEqual(active.resolve().name, "codex.log")
-        self.assertEqual(active.read_text(), "codex transcript\n")
+        if os.name == "nt":
+            self.assertTrue(active.exists())
+            self.assertTrue(os.path.samefile(
+                active, self.dir / ".casefile" / "transcripts" / "20260101T000000Z" / "codex.log"))
+        else:
+            self.assertTrue(active.is_symlink())
+            self.assertEqual(active.resolve().name, "codex.log")
+        self.assertEqual(active.read_text(encoding="utf-8"), "codex transcript\n")
         self.cli("channel", "state", expect=0)
-        self.assertEqual(active.resolve().name, "state.log")
+        if os.name == "nt":
+            self.assertTrue(os.path.samefile(active, self.dir / ".casefile" / "ui" / "state.log"))
+        else:
+            self.assertEqual(active.resolve().name, "state.log")
 
     def test_unknown_channel_rejected(self):
         r = self.cli("channel", "gpt9")
@@ -2571,13 +2628,14 @@ class UpgradeAndSymlinkTests(CliBase):
         bindir = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(bindir, ignore_errors=True))
         r1 = cf.install_cli_symlink(bindir, force=False)
-        self.assertEqual(r1["action"], "linked")
+        self.assertEqual(r1["action"], "wrote" if os.name == "nt" else "linked")
         link = Path(r1["path"])
         self.assertTrue(link.is_symlink() or link.exists())
-        self.assertEqual(link.resolve(), cf.cli_source_path())
+        if os.name != "nt":
+            self.assertEqual(link.resolve(), cf.cli_source_path())
         r2 = cf.install_cli_symlink(bindir, force=False)
         self.assertEqual(r2["action"], "unchanged")
-        # launcher runs boot --help via the symlink
+        # launcher runs boot --help via the symlink/shim
         p = subprocess.run([str(link), "boot", "--help"],
                            capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -2596,16 +2654,18 @@ class UpgradeAndSymlinkTests(CliBase):
         p = subprocess.run(
             [sys.executable, str(CASEFILE), "upgrade", "--no-pull", "--no-reexec",
              "--bin-dir", str(bindir)],
-            cwd=self.dir, capture_output=True, text=True, env=env)
+            cwd=self.dir, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", env=env)
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
         self.assertIn("cli:", p.stdout)
         self.assertIn("hooks:", p.stdout)
-        body = skill.read_text()
+        body = skill.read_text(encoding="utf-8")
         self.assertNotIn("STALE SKILL CONTENT", body)
         self.assertIn("CASEFILE_AUTHOR", body)
-        link = bindir / "casefile"
+        link = bindir / ("casefile.cmd" if os.name == "nt" else "casefile")
         self.assertTrue(link.exists())
-        self.assertEqual(link.resolve(), CASEFILE.resolve())
+        if os.name != "nt":
+            self.assertEqual(link.resolve(), CASEFILE.resolve())
 
     def test_upgrade_without_project_still_links(self):
         bindir = Path(tempfile.mkdtemp())
@@ -2617,9 +2677,10 @@ class UpgradeAndSymlinkTests(CliBase):
         p = subprocess.run(
             [sys.executable, str(CASEFILE), "upgrade", "--no-pull", "--no-hooks",
              "--bin-dir", str(bindir)],
-            cwd=empty, capture_output=True, text=True, env=env)
+            cwd=empty, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", env=env)
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
-        self.assertTrue((bindir / "casefile").exists())
+        self.assertTrue((bindir / ("casefile.cmd" if os.name == "nt" else "casefile")).exists())
 
 
 class IdentityMandateTests(CliBase):
